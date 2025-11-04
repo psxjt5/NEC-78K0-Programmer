@@ -1,9 +1,23 @@
+/*
+    Arduino-Based NEC 78K Programmer
+    06/04/2024
+    James.Todd@nottingham.ac.uk
+*/
+
 #pragma once
 
 #include "ConsoleLog.h"
 #include "SDStorage.h"
+#include <avr/pgmspace.h>
 
 #include <Arduino.h>
+
+// CPU Properties
+int inline CPU_CLOCK_SPEED = 1000; // in 10KHz Units.
+int inline CPU_FLASH_SIZE = 65534; // in bytes.
+int inline CPU_PER_BYTE_PREWRITE_DELAY = 230; // Clock Cycles.
+int inline CPU_PER_BYTE_WRITE_DELAY = 1010; // Clock Cycles.
+int inline CPU_DELAY_COM_COM = 1000; // ms
 
 // Programmer Pins
 # pragma region PROG_PINS
@@ -28,7 +42,7 @@ enum PROG_DELAY {
     PROG_DELAY_DATACK       =       350,        // Delay between sending data, and then attempting to read the response from the Microcontroller.
     PROG_DELAY_FRQCAL       =       2200,       // Delay between setting the Clock Frequency and any further communications.
     PROG_DELAY_ERASETMSET   =       1200,       // Delay between setting the Erasure Time and any further communications.
-    PROG_DELAY_WRITE        =       1010        // Delay for Writing.
+    PROG_DELAY_WRITE        =       1010,       // Delay for Writing.
 };
 
 // Programmer Communication Modes
@@ -82,6 +96,7 @@ enum PROG_VENDOR {
 enum PROG_STATUS {
     PROG_STATUS_ERASING             = 0x80,     // Microcontroller is currently Erasing.
     PROG_STATUS_WRITING             = 0x40,     // Microcontroller is currently Writing/Programming.
+    PROG_STATUS_PREWRITING          = 0x40,     // Microcontroller is currently Pre Writing.
     PROG_STATUS_VERIFYING           = 0x20,     // Microcontroller is currently Verifying.
     PROG_STATUS_BLANKCHK            = 0x10,     // Microcontroller is currently Blank Checking.
     PROG_STATUS_ERASING_FAILED      = 0x08,     // Microcontroller Erase has failed.
@@ -114,7 +129,14 @@ bool FlashEraseTimeSetting(int High, int Mid, int Low, int Exp);
 bool GetSiliconSignatureData();
 bool GetCurrentStatus();
 bool Write(byte Low, byte Mid, byte High, byte Data);
+bool BulkWrite(const byte* dataArray, int length, bool blankIgnore = false);
+bool PreWrite();
+bool Erase();
 void PowerDownChip();
+
+// Timing Utilities
+int CalculateEraseTime(int WriteSize);
+int CalculatePreWriteTime();
 
 // RE Utilities
 void FindBlankAreas();

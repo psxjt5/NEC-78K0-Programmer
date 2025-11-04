@@ -1,3 +1,9 @@
+/*
+    Arduino-Based NEC 78K Programmer
+    06/04/2024
+    James.Todd@nottingham.ac.uk
+*/
+
 #include "NEC78K0-Programmer.h"
 
 int             PROG_PIN_SCK;           // Connects to: TX
@@ -63,7 +69,10 @@ void PowerOnChip() {
 
 void SelectCommunicationMethod(PROG_MODE ProgrammingMode) {
 
-    OutputToConsoleDebug("Selecting Communication Method: " + String(ProgrammingMode) + ".");
+    // Use a stack buffer for debug to avoid temporary String allocations
+    char dbgBuf[40];
+    snprintf(dbgBuf, sizeof(dbgBuf), "Selecting Communication Method: %d.", (int)ProgrammingMode);
+    OutputToConsoleDebug(dbgBuf);
 
     for (int i = 0; i < ProgrammingMode; i++)
     {
@@ -85,7 +94,9 @@ bool SynchronisationDetectionProcessing() {
     // Send the Reset Command.
     for (int i = 0; i < 16; i++)
     {
-        OutputToConsoleDebug("Sending Reset Command, Attempt: " + String(int(i + 1)));
+        char dbgBuf[40];
+        snprintf(dbgBuf, sizeof(dbgBuf), "Sending Reset Command, Attempt: %d", i + 1);
+        OutputToConsoleDebug(dbgBuf);
         SendCommand(PROG_CMD_RESET);
         Delay(PROG_DELAY_COMACK);
 
@@ -93,6 +104,9 @@ bool SynchronisationDetectionProcessing() {
             Delay(PROG_DELAY_ACKCOM);
             OutputToConsoleDebug(F("Received Acknowledgement Response from Microcontroller."));
             return true;
+        }
+        if (ReceiveCommand(PROG_CMD_RETURN_NACK)) {
+            continue;
         }
 
         Delay(PROG_DELAY_ACKCOM);
@@ -261,6 +275,8 @@ bool GetSiliconSignatureData() {
             OutputToConsoleDebug(F("Received Silicon Signature Successfully."));
             return true;
         }
+
+        ReceiveCommand(PROG_CMD_RETURN_ACK);
     }
 
     Delay(PROG_DELAY_ACKCOM);
@@ -292,13 +308,10 @@ bool GetCurrentStatus() {
             OutputToConsoleDebug(F("Received Final Status Check Acknowledgement"));
             Delay(PROG_DELAY_ACKCOM);
 
+            PrintCurrentStatus();
+
             return true;
         }
-
-        Delay(PROG_DELAY_ACKCOM);
-        OutputToConsole(F("Status Check Request Failed."));
-        return false;
-
     }
 
     Delay(PROG_DELAY_ACKCOM);
@@ -376,6 +389,131 @@ bool Write(byte Low, byte Mid, byte High, byte Data) {
 
 }
 
+bool BulkWrite(const byte* dataArray, int length, bool blankIgnore = false) {
+    OutputToConsole(F("Beginning Bulk Write"));
+
+    char logBuffer[50];  // Pre-allocate buffer for logging
+    bool success = true;
+
+    for (int i = 0; i < length && success; i++) {
+        uint8_t low  = (uint8_t)(i & 0xFF);
+        uint8_t mid  = (uint8_t)((i >> 8) & 0xFF);
+        uint8_t high = (uint8_t)((i >> 16) & 0xFF);
+        uint8_t data = pgm_read_byte(&dataArray[i]);
+
+        if (data == 0xFF && blankIgnore) {
+            OutputToConsole("Skipping Blank Location");
+            continue;
+        }
+
+        snprintf(logBuffer, sizeof(logBuffer), "Writing block at %02X:%02X:%02X", high, mid, low);
+        OutputToConsole(logBuffer);
+
+        // Only log every 16 bytes to reduce memory usage from string operations
+        // if (i % 16 == 0) {
+        //     snprintf(logBuffer, sizeof(logBuffer), "Writing block at %02X:%02X:%02X", high, mid, low);
+        //     OutputToConsole(logBuffer);
+        // }
+
+        success = Write(low, mid, high, data);
+        if (!success) {
+            OutputToConsole(F("Bulk Write failed"));
+            return false;
+        }
+    }
+
+    OutputToConsole(F("Bulk Write completed successfully"));
+    return true;
+}
+
+bool PreWrite() {
+    int msPrewriteDelay = CalculatePreWriteTime();
+    OutputToConsole("Pre-Writing Flash");
+
+    // Send the Pre-Write Command
+    OutputToConsoleDebug(F("Sending Pre-Write Request Command."));
+    SendCommand(PROG_CMD_PRE_WRITE);
+    Delay(PROG_DELAY_COMACK);
+
+    if (ReceiveCommand(PROG_CMD_RETURN_ACK)) {
+        Delay(msPrewriteDelay);
+        for (int i = 0; i < 16; i++)
+        {
+            GetCurrentStatus();
+            if (PROG_STATUS_CURRENT == PROG_STATUS_PREWRITING) {
+                continue;
+            }
+            else if (PROG_STATUS_CURRENT == PROG_STATUS_WRITING_FAILED) {
+                OutputToConsole(F("PreWrite Failed."));
+                return false;
+            }
+            else
+            {
+                OutputToConsole(F("PreWrite Successfully Completed."));
+                return true;
+            }
+        }
+        return false;        
+    } else {
+        Delay(PROG_DELAY_ACKCOM);
+        OutputToConsole(F("PreWrite Request Failed."));
+        return false;
+    }
+}
+
+bool Erase() {
+    int msEraseDelay = CalculateEraseTime(CPU_FLASH_SIZE);
+    OutputToConsole("Erasing Flash");
+
+    // Send the Prewrite Command
+    if (!PreWrite()) {
+        return false;
+    }
+    Delay(CPU_DELAY_COM_COM);
+
+erase:
+    // Send the Erase Command
+    OutputToConsoleDebug(F("Sending Erase Request Command."));
+    SendCommand(PROG_CMD_ERASE);
+    Delay(PROG_DELAY_COMACK);
+
+    if (ReceiveCommand(PROG_CMD_RETURN_ACK)) {
+        Delay(15000);
+        for (int i = 0; i < 16; i++)
+        {
+            if (!GetCurrentStatus()) {
+                return false;
+            }
+
+            if (PROG_STATUS_CURRENT == PROG_STATUS_READY) {
+                // Done
+                OutputToConsole(F("Erasing Successfully Completed"));
+                return true;
+            }
+            else if (PROG_STATUS_CURRENT == PROG_STATUS_ERASING) {
+                continue;
+            }
+            else if (PROG_STATUS_CURRENT == PROG_STATUS_ERASING_FAILED) {
+                OutputToConsole(F("Erasing Failed"));
+                return false;
+            }
+            else if (PROG_STATUS_CURRENT == PROG_STATUS_BLANKCHK) {
+                continue;
+            }
+            else if (PROG_STATUS_CURRENT == PROG_STATUS_BLANKCHK_FAILED) {
+                goto erase;
+            }
+            else
+            {
+                OutputToConsole(F("Unexpected error"));
+                continue;
+            }
+        }
+    } else {
+        return false;
+    }
+}
+
 void PowerDownChip() {
 
     OutputToConsole(F("Powering Down Chip."));
@@ -397,6 +535,76 @@ void PowerDownChip() {
 
 }
 
+int CalculateEraseTime(int WriteSize) {
+    int ClockCompensation = 1;
+    int n = 0;
+    int WriteRetries = 1;
+
+    // Calculate the compensation for the clock speed.
+
+    if (( 100 <= CPU_CLOCK_SPEED ) && (128 >= CPU_CLOCK_SPEED)) {
+        n = (2 + 4);
+    }
+    else if ((128 < CPU_CLOCK_SPEED ) && (256 >= CPU_CLOCK_SPEED)) {
+        n = (3 + 4);
+    }
+    else if ((256 < CPU_CLOCK_SPEED ) && (512 >= CPU_CLOCK_SPEED)) {
+        n = (4 + 4);
+    }
+    else if ((512 < CPU_CLOCK_SPEED ) && (1000 >= CPU_CLOCK_SPEED)) {
+        n = (5 + 4);
+    }
+
+    ClockCompensation <<= n;
+    OutputToConsoleDebug("Clock Compensation: " + String(ClockCompensation));
+
+    // Calculate the wait time, including clock speed compensation and per-byte write speed compensation. Then calculate this in ms.
+
+    // int WaitTime = CPU_PER_BYTE_WRITE_DELAY; // 1010
+    // OutputToConsole(String(WaitTime));
+    // WaitTime += ClockCompensation;
+    // OutputToConsole(String(WaitTime));
+    // WaitTime *= WriteRetries;
+    // OutputToConsole(String(WaitTime));
+    // WaitTime += (ClockCompensation * 2);
+    // OutputToConsole(String(WaitTime));
+    // WaitTime *= WriteSize;
+    // OutputToConsole(String(WaitTime));
+
+    // OutputToConsole("Erase Wait Time Calculated: " + String(WaitTime) + " ms");
+    return 1000;
+}
+
+int CalculatePreWriteTime() {
+    int ClockCompensation = 1;
+    int n = 0;
+
+    // Calculate the compensation for the clock speed.
+
+    if (( 100 <= CPU_CLOCK_SPEED ) && (128 >= CPU_CLOCK_SPEED)) {
+        n = (2 + 4);
+    }
+    else if ((128 < CPU_CLOCK_SPEED ) && (256 >= CPU_CLOCK_SPEED)) {
+        n = (3 + 4);
+    }
+    else if ((256 < CPU_CLOCK_SPEED ) && (512 >= CPU_CLOCK_SPEED)) {
+        n = (4 + 4);
+    }
+    else if ((512 < CPU_CLOCK_SPEED ) && (1000 >= CPU_CLOCK_SPEED)) {
+        n = (5 + 4);
+    }
+
+    ClockCompensation <<= n;
+    OutputToConsoleDebug("Clock Compensation: " + String(ClockCompensation));
+
+    // Calculate the wait time, including clock speed compensation and per-byte write speed compensation. Then calculate this in ms.
+
+    int WaitTime = (((CPU_PER_BYTE_PREWRITE_DELAY + ClockCompensation) * CPU_FLASH_SIZE) / CPU_CLOCK_SPEED) / 10;
+    
+    OutputToConsole("PreWrite Wait Time Calculated: " + String(WaitTime) + " ms");
+
+    return 1000;
+}
 
 void FindBlankAreas() {
     byte High = 0x00;
@@ -456,6 +664,10 @@ void Delay(PROG_DELAY Delay, bool Microseconds) {
 
 }
 
+void Delay(int Milliseconds) {
+    delay(Milliseconds);
+}
+
 void ClockPulse() {
 
     // Pulse the Clock for one tick.
@@ -507,14 +719,16 @@ bool ReceiveCommand(PROG_CMD_RETURN ReturnCode) {
         ClockPulse();
         int CurrentByte = digitalRead(PROG_PIN_RX);
 
-        OutputToConsoleDebug("Read (Bit): " + String(CurrentByte));
+        //OutputToConsoleDebug("Read (Bit): " + String(CurrentByte));
 
         if (CurrentByte == 1) {
             bitSet(Command, i);
         }
     }
 
-    OutputToConsoleDebug("Read (Byte): " + String(Command));
+    char dbgBuf[32];
+    snprintf(dbgBuf, sizeof(dbgBuf), "Read (Byte): %u", Command);
+    OutputToConsoleDebug(dbgBuf);
 
     // Check if the response from the Microcontroller is the expected one.
     return Command == ReturnCode;
@@ -531,7 +745,7 @@ byte ReceiveData() {
         ClockPulse();
         int CurrentByte = digitalRead(PROG_PIN_RX);
 
-        OutputToConsoleDebug("Read (Bit): " + String(CurrentByte));
+        //OutputToConsoleDebug("Read (Bit): " + String(CurrentByte));
 
         if (CurrentByte == 1) {
             bitSet(Data, i);
